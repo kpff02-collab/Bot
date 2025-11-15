@@ -1,0 +1,512 @@
+# main.py
+# Requirements: discord.py, chat-exporter
+# pip install -U discord.py chat-exporter
+
+import discord
+from discord import app_commands, ui
+import asyncio
+import datetime
+import json
+import os
+import io
+import re
+import chat_exporter
+
+# ---------------- CONFIG - update these IDs to match your server ----------------
+TRANSCRIPTS_CHANNEL_ID = 1439084635270287441  # where transcripts are posted (change)
+OWNER_ROLE_ID = 1431470223613231168  # owner role id (change)
+ALLOWED_CLOSE_ROLES = [1431470223613231168, 1431470180260642948]  # staff roles that can close (change)
+
+# Map ticket_type -> category id (where tickets will be created)
+CATEGORY_MAP = {
+    "entry_mm": 1439109694169026642,
+    "junior_mm": 1439110172923658411,
+    "mm": 1439110477627130006,
+    "senior_mm": 1439110859732287549,
+    "elite_mm": 1439111203438989485,
+    "executive_mm": 1439111448981672076,
+}
+
+# Map ticket_type -> role id that may handle that tier (change these to your server role IDs)
+ROLE_MAP = {
+    "entry_mm": 1439109022384132126,
+    "junior_mm": 1439109096946012170,
+    "mm": 1439109185278312518,
+    "senior_mm": 1439109238357229578,
+    "elite_mm": 1439109313334612102,
+    "executive_mm": 1439109382968184833,
+}
+# ------------------------------------------------------------------------------
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+intents.guilds = True
+
+# ---------------- helpers ----------------
+def mentions_check(text: str) -> bool:
+    if not text:
+        return False
+    if "@everyone" in text or "@here" in text:
+        return True
+    return bool(re.search(r"<@&\d+>", text))
+
+def sanitize_channel_name(name: str, max_len: int = 80) -> str:
+    safe = re.sub(r"[^a-z0-9\-]", "-", name.lower())
+    # collapse multiple dashes
+    safe = re.sub(r"-+", "-", safe)
+    return safe[:max_len].strip("-")
+
+async def export_and_post_transcript(bot: "Bot", channel: discord.TextChannel, ticket_info: dict, closed_by: discord.Member):
+    """Export chat via chat_exporter and post to transcripts channel (best-effort)."""
+    try:
+        transcript = await chat_exporter.export(
+            channel,
+            limit=500,
+            tz_info="UTC",
+            military_time=False,
+            bot=bot,
+        )
+    except Exception:
+        transcript = None
+
+    if transcript:
+        transcript_file = discord.File(io.BytesIO(transcript.encode()), filename=f"transcript-{channel.name}.html")
+        embed = discord.Embed(title="Transcript", description="Ticket transcript", color=0x2f3136)
+        if ticket_info:
+            embed.add_field(name="Opened by", value=f'<@{ticket_info.get("creator_id")}>', inline=False)
+        embed.add_field(name="Closed by", value=closed_by.mention if closed_by else "Unknown", inline=False)
+        transcripts_channel = bot.get_channel(TRANSCRIPTS_CHANNEL_ID)
+        if transcripts_channel:
+            try:
+                await transcripts_channel.send(file=transcript_file, embed=embed)
+            except Exception:
+                pass
+
+# ---------------- shared close process ----------------
+async def close_ticket_process(bot: "Bot", channel: discord.TextChannel, closed_by: discord.Member):
+    ticket_id = None
+    for t_id, info in list(bot.active_tickets.items()):
+        if info.get("channel_id") == channel.id:
+            ticket_id = t_id
+            break
+    if ticket_id is None:
+        return False
+
+    ticket_info = bot.active_tickets.pop(ticket_id, None)
+    await export_and_post_transcript(bot, channel, ticket_info, closed_by)
+    try:
+        await channel.delete()
+    except Exception:
+        pass
+    return True
+
+# ---------------- Bot ----------------
+class Bot(discord.Client):
+    def __init__(self):
+        super().__init__(intents=intents)
+        self.tree = app_commands.CommandTree(self)
+        self.synced = False
+        self.ticket_count = 0
+        self.active_tickets = {}  # ticket_id -> info dict
+        self.afk_users = {}
+
+    async def on_ready(self):
+        if not self.synced:
+            await self.tree.sync()
+            self.synced = True
+        await self.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name="MM Tickets"))
+        print(f"Bot ready: {self.user} (ID: {self.user.id})")
+
+    async def on_message(self, message: discord.Message):
+        if message.author.bot:
+            return
+
+        # remove AFK if present
+        if message.author.id in self.afk_users:
+            original = self.afk_users[message.author.id].get("original_nick")
+            self.afk_users.pop(message.author.id, None)
+            try:
+                if original:
+                    await message.author.edit(nick=original)
+                else:
+                    await message.author.edit(nick=None)
+                await message.channel.send(f"{message.author.mention} is no longer AFK.")
+            except discord.Forbidden:
+                await message.channel.send(f"{message.author.mention} is no longer AFK. (Could not change nickname)")
+
+        # AFK mentions
+        if message.mentions:
+            for m in message.mentions:
+                if m.id in self.afk_users:
+                    reason = self.afk_users[m.id].get("reason", "No reason provided.")
+                    await message.channel.send(f"{m.mention} is currently away: \"{reason}\"")
+
+        if message.content.startswith("."):
+            await self.dot_cmds(message)
+        elif message.content.startswith("$"):
+            await self.dollar_cmds(message)
+
+    # lightweight prefix commands
+    async def dot_cmds(self, message: discord.Message):
+        cmd = message.content[1:].lower()
+        try:
+            if cmd == "roblox":
+                await message.delete()
+                await message.channel.send("https://www.roblox.com/users/8528868454/profile")
+            elif cmd == "mm2":
+                await message.delete()
+                await message.channel.send("https://www.roblox.com/share?code=b50c09c50c1ff54db946b19f1c73cf10&type=Server")
+            elif cmd == "ltc":
+                await message.delete()
+                await message.channel.send("Li9Q1yU1zxts8kWZLqPgDWcjB2AFDJnNzt")
+            elif cmd == "vouch":
+                await message.delete()
+                await message.channel.send("**Make sure to vouch in <#1431462527400677567>**")
+            elif cmd == "usdt":
+                await message.delete()
+                await message.channel.send("0x74BFD3E264Dc6653Da32Fb02Cf1AA48ddc07633C")
+        except Exception:
+            pass
+
+    async def dollar_cmds(self, message: discord.Message):
+        if not message.author.guild_permissions.administrator:
+            return
+        cmd = message.content[1:].lower()
+        if cmd == "delete":
+            await self.delete_ticket_by_channel(message.channel, message.author)
+        elif cmd == "close":
+            await close_ticket_process(self, message.channel, message.author)
+
+    async def delete_ticket_by_channel(self, channel: discord.TextChannel, by_member: discord.Member):
+        tid = None
+        for t_id, info in list(self.active_tickets.items()):
+            if info.get("channel_id") == channel.id:
+                tid = t_id
+                break
+        if tid is None:
+            try:
+                await channel.send("This command can only be used in ticket channels!")
+            except Exception:
+                pass
+            return False
+        self.active_tickets.pop(tid, None)
+        try:
+            await channel.send(f"Ticket deleted by {by_member.mention}")
+        except Exception:
+            pass
+        try:
+            await channel.delete()
+        except Exception:
+            pass
+        return True
+
+# ---------------- Ticket UI ----------------
+class TicketTypeSelector(ui.Select):
+    def __init__(self):
+        options = [
+            discord.SelectOption(label="Entry Middleman : $0 – $25", value="entry_mm"),
+            discord.SelectOption(label="Junior Middleman : $25 – $150", value="junior_mm"),
+            discord.SelectOption(label="Middleman : $150 – $300", value="mm"),
+            discord.SelectOption(label="Senior Middleman : $300 – $700", value="senior_mm"),
+            discord.SelectOption(label="Elite Middleman : $700 – $1,000", value="elite_mm"),
+            discord.SelectOption(label="Executive Middleman : (No Limit)", value="executive_mm"),
+        ]
+        super().__init__(placeholder="Select ticket type...", options=options, custom_id="ticket_type_selector")
+
+    async def callback(self, interaction: discord.Interaction):
+        # open modal to gather trade info, pass selected ticket_type key
+        await interaction.response.send_modal(TicketInfoModal(self.values[0]))
+
+
+class TicketTypeView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(TicketTypeSelector())
+
+
+class TicketInfoModal(ui.Modal):
+    def __init__(self, ticket_type: str):
+        display_names = {
+            "entry_mm": "Entry Middleman",
+            "junior_mm": "Junior Middleman",
+            "mm": "Middleman",
+            "senior_mm": "Senior Middleman",
+            "elite_mm": "Elite Middleman",
+            "executive_mm": "Executive Middleman",
+        }
+        pretty = display_names.get(ticket_type, ticket_type)
+        super().__init__(title=f"{pretty} Ticket Information")
+        self.ticket_type = ticket_type
+
+        # universal fields
+        self.trader = ui.TextInput(
+            label="Who's your Trader? (ID or username)",
+            placeholder="EX: 705256895711019041 or username",
+            required=True,
+            max_length=100
+        )
+        self.add_item(self.trader)
+
+        self.you_giving = ui.TextInput(
+            label="What are YOU giving?",
+            placeholder="Be specific (item / amount).",
+            required=True,
+            max_length=300
+        )
+        self.add_item(self.you_giving)
+
+        self.other_giving = ui.TextInput(
+            label="What is the OTHER trader giving?",
+            placeholder="Be specific (item / amount).",
+            required=True,
+            max_length=300
+        )
+        self.add_item(self.other_giving)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        bot: Bot = interaction.client
+
+        # prevent duplicates
+        for info in bot.active_tickets.values():
+            if info.get("creator_id") == interaction.user.id:
+                await interaction.followup.send("You already have an open ticket!", ephemeral=True)
+                return
+
+        bot.ticket_count += 1
+        ticket_id = bot.ticket_count
+
+        # Build overwrites: default deny, creator allow, owner role allow, tier-role allow
+        overwrites = {
+            interaction.guild.default_role: discord.PermissionOverwrite(view_channel=False)
+        }
+        overwrites[interaction.user] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+
+        # owner always
+        owner_role = interaction.guild.get_role(OWNER_ROLE_ID)
+        if owner_role:
+            overwrites[owner_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True)
+
+        # tier role (only the role handling this tier)
+        tier_role_id = ROLE_MAP.get(self.ticket_type)
+        if tier_role_id:
+            tier_role = interaction.guild.get_role(tier_role_id)
+            if tier_role:
+                overwrites[tier_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+
+        # bot itself
+        overwrites[interaction.guild.me] = discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True)
+
+        # determine category
+        category_id = CATEGORY_MAP.get(self.ticket_type)
+        category = bot.get_channel(category_id) if category_id else None
+        if not category:
+            category = discord.utils.get(interaction.guild.categories, name="tickets")
+            if not category:
+                category = await interaction.guild.create_category("tickets")
+
+        # create channel name (safe)
+        safe_name = sanitize_channel_name(interaction.user.name)
+        channel_name = f"ticket-{safe_name}"
+
+        try:
+            ticket_channel = await interaction.guild.create_text_channel(
+                name=channel_name,
+                overwrites=overwrites,
+                category=category,
+                topic=f"{self.ticket_type} ticket created by {interaction.user.name} | ID: {ticket_id}"
+            )
+        except Exception:
+            await interaction.followup.send("❌ Failed to create ticket channel. Contact staff.", ephemeral=True)
+            return
+
+        # If trader field looks numeric, try to add them to the channel automatically
+        trader_raw = self.trader.value.strip()
+        added_users = []
+        if trader_raw.isdigit():
+            try:
+                trader_member = await interaction.guild.fetch_member(int(trader_raw))
+            except Exception:
+                trader_member = None
+            if trader_member:
+                try:
+                    await ticket_channel.set_permissions(trader_member, view_channel=True, send_messages=True)
+                    added_users.append(trader_member.id)
+                except Exception:
+                    pass
+
+        # store ticket
+        ticket_info = {
+            "channel_id": ticket_channel.id,
+            "creator_id": interaction.user.id,
+            "created_at": datetime.datetime.utcnow().isoformat(),
+            "ticket_type": self.ticket_type,
+            "added_users": added_users,
+            "trader_raw": self.trader.value,
+            "you_giving": self.you_giving.value,
+            "other_giving": self.other_giving.value,
+            "claimer_id": None
+        }
+        bot.active_tickets[ticket_id] = ticket_info
+
+        # embed
+        display_names = {
+            "entry_mm": "Entry Middleman",
+            "junior_mm": "Junior Middleman",
+            "mm": "Middleman",
+            "senior_mm": "Senior Middleman",
+            "elite_mm": "Elite Middleman",
+            "executive_mm": "Executive Middleman",
+        }
+        pretty = display_names.get(self.ticket_type, self.ticket_type)
+
+        embed = discord.Embed(title=f"{pretty} Ticket #{ticket_id}", description=f"Ticket created by {interaction.user.mention}", color=0x2f3136)
+        if interaction.guild.icon:
+            embed.set_thumbnail(url=interaction.guild.icon.url)
+        embed.add_field(name="Trader", value=ticket_info["trader_raw"] or "—", inline=False)
+        embed.add_field(name="You are giving", value=ticket_info["you_giving"] or "—", inline=False)
+        embed.add_field(name="Other trader giving", value=ticket_info["other_giving"] or "—", inline=False)
+        embed.set_footer(text=f"Created at {datetime.datetime.utcnow().strftime('%m-%d %H:%M UTC')}")
+
+        controls = TicketControlView(ticket_id, self.ticket_type)
+
+        # ping tier role briefly to notify (send then delete)
+        ping_list = []
+        if tier_role_id:
+            ping_list.append(f"<@&{tier_role_id}>")
+        if owner_role:
+            ping_list.append(f"<@&{owner_role.id}>")
+        if ping_list:
+            try:
+                ping_msg = await ticket_channel.send(" ".join(ping_list))
+                await ping_msg.delete()
+            except Exception:
+                pass
+
+        await ticket_channel.send(f"{interaction.user.mention} **Thank you for opening a ticket. A middleman team member will be with you shortly.**")
+        await ticket_channel.send(embed=embed, view=controls)
+
+        await interaction.followup.send(f"{pretty} Ticket created! Please check {ticket_channel.mention}", ephemeral=True)
+
+
+# ---------------- Controls: Claim & Close ----------------
+class ClaimButton(ui.Button):
+    def __init__(self, ticket_id: int, ticket_type: str):
+        super().__init__(label="Claim Ticket", style=discord.ButtonStyle.green, custom_id=f"claim:{ticket_id}")
+        self.ticket_id = ticket_id
+        self.ticket_type = ticket_type
+
+    async def callback(self, interaction: discord.Interaction):
+        bot: Bot = interaction.client
+        member = interaction.user
+
+        tier_role_id = ROLE_MAP.get(self.ticket_type)
+        has_permission = False
+        if tier_role_id and any(r.id == tier_role_id for r in member.roles):
+            has_permission = True
+        if any(r.id == OWNER_ROLE_ID for r in member.roles):
+            has_permission = True
+
+        if not has_permission:
+            await interaction.response.send_message("❌ You don't have permission to claim this ticket.", ephemeral=True)
+            return
+
+        # find ticket entry
+        ticket_id = None
+        for t_id, info in bot.active_tickets.items():
+            if info.get("channel_id") == interaction.channel.id:
+                ticket_id = t_id
+                break
+        if ticket_id is None:
+            await interaction.response.send_message("This doesn't look like a valid ticket channel.", ephemeral=True)
+            return
+
+        ticket_info = bot.active_tickets.get(ticket_id)
+        if ticket_info.get("claimer_id"):
+            await interaction.response.send_message("This ticket is already claimed.", ephemeral=True)
+            return
+
+        # set claimer
+        claimer = member
+        ticket_info["claimer_id"] = claimer.id
+
+        chan = interaction.channel
+        try:
+            # allow claimer full access
+            await chan.set_permissions(claimer, view_channel=True, send_messages=True, manage_messages=True)
+            # restrict other members of the tier role from sending (they still can view)
+            tier_role_id = ROLE_MAP.get(self.ticket_type)
+            if tier_role_id:
+                tier_role = interaction.guild.get_role(tier_role_id)
+                if tier_role:
+                    await chan.set_permissions(tier_role, view_channel=True, send_messages=False)
+            await interaction.response.send_message(f"✅ {claimer.mention} has claimed this ticket and is now handling it.", ephemeral=False)
+        except Exception:
+            await interaction.response.send_message("Failed to set permissions for the claimer. Contact staff.", ephemeral=True)
+
+
+class CloseButton(ui.Button):
+    def __init__(self, ticket_id: int):
+        super().__init__(label="Close Ticket", style=discord.ButtonStyle.red, custom_id=f"close:{ticket_id}")
+        self.ticket_id = ticket_id
+
+    async def callback(self, interaction: discord.Interaction):
+        user_roles = [r.id for r in interaction.user.roles]
+        if not any(r in user_roles for r in ALLOWED_CLOSE_ROLES):
+            await interaction.response.send_message("❌ Only staff members can close tickets!", ephemeral=True)
+            return
+        await interaction.response.send_message("Closing ticket in 5 seconds...", ephemeral=True)
+        await asyncio.sleep(5)
+        await close_ticket_process(interaction.client, interaction.channel, interaction.user)
+
+
+class TicketControlView(ui.View):
+    def __init__(self, ticket_id: int, ticket_type: str):
+        super().__init__(timeout=None)
+        self.ticket_id = ticket_id
+        self.ticket_type = ticket_type
+        self.add_item(ClaimButton(ticket_id, ticket_type))
+        self.add_item(CloseButton(ticket_id))
+
+
+# ---------------- Commands & Bot init ----------------
+bot = Bot()
+
+@bot.tree.command(name="setup", description="Posts the ticket selection message")
+@app_commands.default_permissions(administrator=True)
+async def setup(interaction: discord.Interaction):
+    embed = discord.Embed(title="Create a Ticket to Request a Middleman", description="Select the middleman tier appropriate for your trade.", color=0x2f3136)
+    embed.set_image(url="attachment://Tickets.png")
+    view = TicketTypeView()
+    file = discord.File("Tickets.png", filename="Tickets.png") if os.path.exists("Tickets.png") else None
+    await interaction.response.send_message("Ticket system posted.", ephemeral=True)
+    if file:
+        await interaction.channel.send(embed=embed, view=view, file=file)
+    else:
+        await interaction.channel.send(embed=embed, view=view)
+
+@bot.tree.command(name="afk", description="Set yourself as AFK with a reason")
+@app_commands.describe(reason="The reason why you're going AFK")
+async def afk(interaction: discord.Interaction, reason: str):
+    if mentions_check(reason):
+        await interaction.response.send_message("❌ You cannot use @everyone, @here, or role mentions in your AFK reason!", ephemeral=True)
+        return
+    user = interaction.user
+    current = user.display_name
+    original_nick = user.nick
+    new_nick = (current[:27] + " [AFK]") if len(current) + 6 > 32 else current + " [AFK]"
+    try:
+        await user.edit(nick=new_nick)
+    except Exception:
+        pass
+    bot.afk_users[user.id] = {"reason": reason, "original_nick": original_nick}
+    await interaction.response.send_message(f"✅ {user.mention} is now AFK: \"{reason}\"", ephemeral=True)
+
+
+# Run bot (Railway reads token from Variables)
+if __name__ == "__main__":
+    TOKEN = os.getenv("DISCORD_TOKEN")
+    if not TOKEN:
+        print("ERROR: DISCORD_TOKEN not set in Railway Variables!")
+    bot.run(TOKEN)
